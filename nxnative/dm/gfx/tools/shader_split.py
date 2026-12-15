@@ -49,7 +49,7 @@
 # Pair table: (vertex key, pixel key) of every BNSH variation (every Unity program); dmsh_build uses it to give vertex shaders the outputs their pixel shaders read but they do not write (see dmsh_build.py vs_pad)
 import base64, collections, concurrent.futures as cf, hashlib, json, mmap, multiprocessing as mp, os, posixpath, re, struct, subprocess, sys, zlib
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../games')); import game as _game
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import uepak, eabig
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import uepak, uepak_ue51 as ue51, eabig
 from forkpool import fork_map   # the pool without semaphores (no /dev/shm, as on Android)
 from shader_stage import CS_MAGIC, GFX_MAGIC, glslc_stage, sph_stage   # the stage rules (the Vulkan translator reads them too, without the split's readers)
 GAME = _game.load()   # the current game profile (DM_GAME, required): source group rules and the table header note
@@ -1486,49 +1486,97 @@ def ard_shaders(path, rel, ents, out):
                     if b'\x91\x68\x86\x19' in z: out.extend(glslc_shaders(z, lab, need=False))
 
 UE_LEGACY = 'UE legacy pak'
-def ue_legacy_jobs(files, parts=64, *, archive_paks=()):
-    """Legacy Unreal paks (version 4, DRAGON QUEST XI S: pakchunk0-Switch.pak and pakchunk1-Switch.pak, 13.8 GB, and the update's *_0_P.pak) and the inline paks of UE 4.27 (one pak with the
-    shaders in its cooked packages, cooked with the shared material shader code off): the engine mounts them all as one view, and a patch pak (name ending in _P.pak) wins over the others
-    for the same path. Version 8 reads shader archives (Unreal 4.22, Minecraft Dungeons) and the shaders a game keeps inline instead (Trials of Mana: .uexp and GlobalShaderCache-*.bin),
-    and orders patches by the numeric suffix before _P. A pak of an archive version (archive_paks) is left to the archive step: a cook shares its material shader code or does not for the
-    whole cook, so a pak beside an archive pak keeps its shaders in the archives too.   → ([(pak path, rel, (UE_LEGACY, names)), …] in about equal raw sizes, the pak paths taken)"""
-    inline = uepak.inline_set(p for p, _ in files if p.endswith('.pak'))   # inline version 11 paks, decided for the whole RomFS (uepak.inline_set: ASTRONEER)
-    def pak_priority(p, rel):
-        try:
-            with open(p, 'rb') as f: version = uepak.pak_version(f)
+UE_LEGACY, UE_IO = 'UE legacy pak', 'UE IoStore'
+
+def ue_legacy_jobs(files, parts=64, mains=()):
+    """Unreal paks whose shaders are inline in the cooked packages (ue51.inline_shaders): legacy paks (version 4, DRAGON QUEST XI S: pakchunk0-Switch.pak and pakchunk1-Switch.pak, 13.8 GB,
+    and the update's *_0_P.pak) and version 11 paks without shader code archives (OCTOPATH TRAVELER II: Majesty-Switch.pak, 3.3 GB). The engine mounts them all as one view, and a patch pak
+    (name ending in _P.pak) wins over the others for the same path. Only the newest copy of each path is scanned. With IoStore on (Mario & Luigi: Brothership) the cooked packages are the export bundles
+    of the containers beside such a pak, the pak holding only the global shader cache of the shaders: those chunks are scanned too, the newest copy of each chunk ID (ue51.mount_order).
+    A v8 or v9 pak can supply a global shader cache and shared shader archives together. Only the inline files go to this scan, and either can lead to inline IoStore bundles with an empty index.
+    A pak whose index is encrypted (Little Nightmares II: Helios-Switch.pak, version 8, every entry encrypted too) is opened with the AES key from mains, the ExeFS main of every version
+    (ue51.Keys), and its jobs carry the key: (UE_LEGACY, names, key). An encrypted container (DRAGON BALL Sparking! ZERO: every pakchunk*-Switch.utoc, the index of the pak beside each
+    encrypted too) is read with the key that opens that pak, else the first key found, and its jobs carry it: (UE_IO, chunks, key).
+    → ([(pak path, rel, (UE_LEGACY, names[, key])) or (TOC path, rel, (UE_IO, chunk indices[, key])), …] in about equal raw sizes, the pak and container paths taken)"""
+    key_of = ue51.Keys(mains)
+    def key(p):
+        try: return key_of(p)
         except (OSError, ValueError, struct.error): return None
-        if version not in uepak.LEGACY and p in archive_paks: return None
-        if not rel.endswith('_P.pak'): return 0
-        patch = re.search(r'_([0-9]+)_P\.pak$', posixpath.basename(rel)) if version == 8 else None
-        return int(patch[1]) + 1 if patch else 1
-    paks = [(priority, r, p) for p, r in files if p.endswith('.pak') and (priority := pak_priority(p, r)) is not None]
+    paks = []
+    for p, r in files:
+        if not p.endswith('.pak'): continue
+        try: inline, archives = ue51.pak_shader_sources(p, key(p))
+        except (OSError, ValueError, struct.error): continue
+        if inline: paks.append((p, r, archives))
     if not paks: return [], set()
-    view, taken = {}, set()
-    for priority, r, p in sorted(paks):   # higher-priority patches replace earlier entries within each pak folder
-        try:
-            pk = uepak.Pak(p)
-        except (OSError, ValueError, struct.error):
-            with open(p, 'rb') as f: version = uepak.pak_version(f)
-            if version in uepak.LEGACY: raise
-            continue   # an encrypted or unsupported index is read by the archive extraction step
-        folder = os.path.dirname(p)
-        with pk.f:
-            if pk.shader_layout() != 'inline': continue
-            taken.add(p)
-            # Unreal searches all paks at a delete record's priority for a live copy. A patch can move an asset between chunks at the same priority.
-            for name in pk.deleted:
-                key = folder, posixpath.normpath(pk.mount + name)
-                if (current := view.get(key)) and current[0] < priority: del view[key]
-            entries = pk.legacy_shader_entries() if pk.version in uepak.LEGACY else ((name, pk.entry(name)) for name in pk.files)
-            for name, e in entries: view[(folder, posixpath.normpath(pk.mount + name))] = (priority, p, r, name, e['raw'])
-    jobs, cur, size, step = [], collections.defaultdict(list), 0, sum(v[4] for v in view.values()) / parts
-    for _, p, r, name, raw in sorted(view.values(), key=lambda x: (x[2], x[3])):
-        cur[(p, r)].append(name); size += raw
-        if size >= step: jobs += [(p_, r_, (UE_LEGACY, tuple(ns))) for (p_, r_), ns in cur.items()]; cur, size = collections.defaultdict(list), 0
-    jobs += [(p_, r_, (UE_LEGACY, tuple(ns))) for (p_, r_), ns in cur.items()]
+    view, keys = {}, {}
+    for p, r, archives in sorted(paks, key=lambda x: (x[1].endswith('_P.pak'), x[1])):   # patch paks last, so they replace; one view per pak folder (one per version given)
+        try:   # all of a pak's names or none: a patch pak read halfway would still replace the base pak's files
+            keys[p] = key_of(p); pk = ue51.Pak(p, keys[p])
+            # Unreal config files hold no GPU code. Some paks encrypt those entries even when the index and shaders are in the clear.
+            entries = [(name, pk.entry(name)) for name in pk.files
+                       if not name.lower().endswith('.ini') and not (archives and name.endswith('.ushaderbytecode'))]
+            folder = os.path.dirname(p)
+            for name, entry in entries:
+                identity = (folder, posixpath.normpath(pk.mount + name))   # pak names use / on every host
+                if entry.get('deleted'): view.pop(identity, None)
+                else: view[identity] = (p, r, name, entry['raw'])   # shared archives routed through ue51.job
+        except (OSError, ValueError) as e: print(f'[RED] /{r}: the pak cannot be read ({e}); its shaders are left out', flush=True)
+    chunks, taken, folders = {}, {p for p, _, _ in paks}, {os.path.dirname(p) for p, _, _ in paks}
+    for p, r in sorted(((p, r) for p, r in files if p.endswith('.utoc') and os.path.dirname(p) in folders), key=lambda x: ue51.mount_order(x[0])):
+        try: t = ue51.Toc(p)
+        except (OSError, ValueError, struct.error) as e: print(f'[RED] /{r}: the container cannot be read ({e}); its shaders are left out', flush=True); continue
+        bundles = t.export_bundles()
+        if not bundles: continue
+        if t.encrypted:
+            beside = p[:-len('.utoc')] + '.pak'
+            keys[p] = (key(beside) if os.path.exists(beside) else None) or next(iter(key_of.found), None)
+            if not keys[p]: print(f'[RED] /{r}: the container is encrypted and no key of the game opens the pak beside it; its shaders are left out', flush=True); continue
+        taken.update([p, *t.ucas_paths()])
+        chunks.update({(os.path.dirname(p), t.ids[i]): (p, r, i, t.ranges[i][1]) for i in bundles})
+    jobs = []
+    def job(p, r, tag, ns): return (p, r, (tag, tuple(ns), keys[p]) if keys.get(p) else (tag, tuple(ns)))
+    for tag, items in ((UE_LEGACY, view.values()), (UE_IO, chunks.values())):
+        cur, size, step = collections.defaultdict(list), 0, sum(v[3] for v in items) / parts
+        for p, r, name, raw in sorted(items, key=lambda x: (x[1], x[2])):
+            cur[(p, r)].append(name); size += raw
+            if size >= step: jobs += [job(p_, r_, tag, ns) for (p_, r_), ns in cur.items()]; cur, size = collections.defaultdict(list), 0
+        jobs += [job(p_, r_, tag, ns) for (p_, r_), ns in cur.items()]
     return jobs, taken
 
 _PAKS = {}
+
+_PAKS = {}
+
+def ue_packages(items, out, shown=8):
+    """Cooked packages [(label, read() → bytes)] of one job, each scanned on its own: one that does not read costs that package, not the rest of its job (a job is about 1/64 of a pak's bytes, up to
+    thousands of files), and only the first few of a job get a line, as a host that is gone fails every package after it, each with its output.
+    → extra for scan_file's result: ('unreadable', the first reason, how many), or None"""
+    first, lost = '', 0
+    for label, read in items:
+        try: ue_inline_shaders(read(), label, out)
+        except (Exception, SystemExit) as e:   # red() is a SystemExit
+            why = str(e) or type(e).__name__;  first = first or why; lost += 1
+            if lost <= shown: print(f'[RED] {why} (its shaders are left out)', flush=True)
+    return ('unreadable', first, lost) if lost else None
+
+
+def ue_legacy_shaders(path, rel, names, out, key=None):
+    """Files of an Unreal pak with inline shaders (ue_legacy_jobs), each decoded block by block (Zlib and LZ4 in ue51.py; others with the game's own decoder, DRAGON QUEST XI S: LZ5) and scanned
+    for the shader records the engine keeps inline; key: the AES key of a pak whose index and entries are encrypted (ue_legacy_jobs) → ue_packages's extra"""
+    pk = _PAKS.get(path) or _PAKS.setdefault(path, ue51.Pak(path, key))
+    label = lambda name: re.sub(r"^(\.\./)+", "", posixpath.normpath(pk.mount + name))   # / on every host so ../ strips and labels match profile shader_groups
+    return ue_packages(((f'/{rel}#{label(name)}', lambda name=name: pk.read(name, decode=oodle)) for name in names), out)
+
+
+def ue_io_shaders(path, rel, chunks, out, key=None):
+    """Export bundles of an IoStore container (ue_legacy_jobs), decoded with the game's own decoder as far as its blocks need it, and scanned as a pak's cooked packages are; labelled by the package's
+    path where the container has a directory index, so that shader_groups and the shader map read as for a pak; key: an encrypted container's AES key (ue_legacy_jobs) → ue_packages's extra"""
+    t, names = _PAKS.get(path) or _PAKS.setdefault(path, (lambda k: (k, k.names()))(ue51.Toc(path, key)))
+    return ue_packages(((f'/{rel}#{names.get(i) or t.ids[i].hex()}', lambda i=i: t.read(i, decode=oodle)) for i in chunks), out)
+
+ZLIB_HEAD = re.compile(b'\x78[\x01\x5e\x9c\xda]')
+
 def ue_legacy_shaders(path, rel, names, out):
     """Files of an inline Unreal pak (ue_legacy_jobs), each decoded block by block (a legacy pak's LZ5 blocks need the game's own decoder, DRAGON QUEST XI S; a version 11 pak's zlib and
     LZ4 blocks are decoded here) and scanned for the shader records the engine keeps inline"""
@@ -1634,6 +1682,21 @@ def ue_inline_shaders(d, label, out):
                     continue
                 if len(shader) == raw and take(shader, start, frequency):
                     break
+    # UE 5.1 (Sparking! ZERO): FShaderMapResourceCode tables contain Oodle-compressed LSLG records inline.
+    # Prove a candidate table by decoding its first record before accepting its offsets.
+    def proved_shader(row):
+        at, size, raw, frequency = row
+        try:
+            decoded = oodle(bytes(d[at:at + size]), raw)
+        except Exception:
+            return False
+        return len(decoded) == raw and decoded[:4] == b'LSLG'
+    for at, size, raw, frequency in ue51.shader_map_entries(d, proved_shader):
+        decoded = oodle(bytes(d[at:at + size]), raw)
+        if len(decoded) != raw:
+            red(f'{label}: shader at {at:#x} decoded to {len(decoded)} bytes, expected {raw}')
+        take(decoded, at, frequency)
+
 def ue_modern_pack(path):
     """Whether the file is an Unreal modern pak (version 11) or an IoStore container (.utoc / .ucas): the shaders of a modern Unreal game live in the shader code archives the decode stage
     wrote (ue_shaders), not in the file, and these are the biggest files of its RomFS (FINAL FANTASY RESONANCE's are 8.9 GB) — reading them whole finds nothing and fills the device's
@@ -2299,9 +2362,12 @@ def scan_file(args):
     if len(args) > 2 and args[2][0] == MONO_ARD:   # files of a Monolith archive (ard_jobs)
         ard_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
-    if len(args) > 2 and args[2][0] == UE_LEGACY:   # files of a legacy Unreal pak (ue_legacy_jobs)
-        ue_legacy_shaders(path, rel, args[2][1], found)
-        return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == UE_LEGACY:   # cooked packages in an encrypted or unencrypted Unreal pak
+        extra = ue_legacy_shaders(path, rel, args[2][1], found, args[2][2] if len(args[2]) > 2 else None)
+        return rel, uniq_keys(found), var_pairs(found), extra or trees
+    if len(args) > 2 and args[2][0] == UE_IO:   # UE5 IoStore export bundles, including Sparking! ZERO's inline shaders
+        extra = ue_io_shaders(path, rel, args[2][1], found, args[2][2] if len(args[2]) > 2 else None)
+        return rel, uniq_keys(found), var_pairs(found), extra or trees
     if len(args) > 2 and head[:4] == CPK:   # entries of a CRI CPK (cpk_jobs)
         cpk_shaders(path, rel, args[2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -2447,7 +2513,7 @@ def main():
         # Decoded Unreal shader code archives (uepak.py): <version dir>/ue_shaders, or DM_UE_SHADERS
         ued = os.environ.get('DM_UE_SHADERS') or os.path.join(os.path.dirname(os.path.abspath(romfs)), 'ue_shaders')
         names = sorted(f for f in os.listdir(ued) if f.endswith('.ushaderbytecode')) if os.path.isdir(ued) else []
-        if uepak.shader_archive_sources(romfs):
+        if GAME.id != '010035F022078000' and uepak.shader_archive_sources(romfs):
             if not names: red(f'the RomFS has Unreal shader archives, but there are no decoded copies in {ued} (the NSP script writes them)')
             # Shader code sharing is chosen for the cook. An ordinary package in a sibling pak does not establish an inline shader source.
             archive_paks.update(p for p, _ in version_files if p.endswith('.pak'))
@@ -2475,7 +2541,7 @@ def main():
     big = [j for p, r in files for j in (linkdata_jobs(p, r) or [])]   # Three Houses' 6.9 GB DATA1.bin: one job per range of entries, not one read of the whole file
     pak_jobs, paks = kpka_jobs(files)   # Monster Hunter Rise's PAKs: the newest copy of each path, in ranges of entries
     tr_jobs, trp = trpfs_jobs(files)   # Pokémon Legends: Z-A's Trinity packs (data.trpfs and its index data.trpfd), decoded by the game's own Oodle in the Mac host
-    ue_jobs, uep = ue_legacy_jobs(files, archive_paks=archive_paks)   # Unreal paks whose cooked packages keep their shaders inline (a legacy pak's LZ5 needs the game's own decoder in the Mac host, DRAGON QUEST XI S)
+    ue_jobs, uep = ue_legacy_jobs(files, mains=main_v)   # Unreal paks whose cooked packages keep their shaders inline (a legacy pak's LZ5 needs the game's own decoder in the Mac host, DRAGON QUEST XI S)
     bd_jobs, bdts = bdt_jobs(files)   # Dark Souls Remastered's dvdbnd archives: the entries of each .bdt by its .bhd5 index, in ranges
     arc_jobs, arcs = smash_arc_jobs(files)   # Super Smash Bros. Ultimate's data.arc: its current files, in ranges
     pz_jobs, pkzs = pkz_jobs(files)   # Bayonetta 3's PKZ archives, Oodle Kraken decoded by the game's own decoder in the Mac host
