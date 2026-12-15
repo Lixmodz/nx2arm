@@ -29,7 +29,8 @@ name: Android app
 on:
   workflow_dispatch:   # a build of the branch, kept as the run's artifact
   push:
-    tags: ['v*']      # a tag only: a branch push builds nothing
+    tags: ['v*']
+    branches: ['feature/sparking-zero-ue51-inline-shaders']   # test APK from the active UE5.1 port branch
 
 permissions:
   contents: write   # the release's assets (the APK)
@@ -45,7 +46,13 @@ jobs:
         # from the tag's checkout - and a tag's checkout has no branches, so arm is fetched by name.
         # The edge config's edge side is the tag itself (HEAD): a main release's diff over arm is empty
         # and ships no edge config, an edge release's carries the merge channel.
-        run: git fetch --depth 1 origin arm:arm
+        run: |
+          git fetch --depth 1 origin arm:arm
+          if [ "${GITHUB_REF}" = "refs/heads/feature/sparking-zero-ue51-inline-shaders" ]; then
+            echo "NX2A_PAYLOAD_REF=HEAD" >> "$GITHUB_ENV"
+          else
+            echo "NX2A_PAYLOAD_REF=arm" >> "$GITHUB_ENV"
+          fi
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'   # the Python the build scripts run on
@@ -103,7 +110,7 @@ jobs:
         # branch, the edge config from arm over the tag being released (HEAD).
         run: |
           export DOTNET="$(which dotnet)"
-          bash packaging/android-apk/build_apk.sh release --payload-ref arm --edge-ref HEAD
+          bash packaging/android-apk/build_apk.sh release --payload-ref "$NX2A_PAYLOAD_REF" --edge-ref HEAD
         env:
           GH_TOKEN: ${{ github.token }}   # the payload release is public
       - name: the game profiles package
