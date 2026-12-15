@@ -778,7 +778,13 @@ def pak_shader_sources(path, key=None):
                 members = any(n.endswith('.uexp') or os.path.basename(n).startswith('GlobalShaderCache-') for n in pak.files)
             return members or inline_in_containers(path), archives
         if ver in LEGACY: return True, False
-        if enc and not key: return False, True
+        if enc and not key:
+            # Sparking! ZERO's UE5.1 material shaders live in adjacent IoStore export
+            # bundles; its encrypted pak index is not evidence of a missing shared
+            # .ushaderbytecode archive. Prefer the readable TOC metadata when it proves
+            # that this pak folder has inline exports and no IoStore shader library.
+            if inline_in_containers(path): return True, False
+            return False, True
         def at(off, n):   # the index and the full directory index are encrypted alike (Pak.read_at)
             b = read_range(f, off, (n + 15) & ~15 if enc else n, path)
             return aes_decrypt(key, b)[:n] if enc else b
