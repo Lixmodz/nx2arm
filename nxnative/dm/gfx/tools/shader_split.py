@@ -2287,7 +2287,7 @@ def scan_file(args):
                 found = ue3_shaders(d, '/' + rel)
             return rel, uniq_keys(found), var_pairs(found), {}
         if ue3.shader_blocks(path) is not None: red(f'/{rel}: UE3 shader cache has not been decoded')
-    if ue_modern_pack(path):   # an Unreal modern pak or an IoStore container: its shaders are in the shader code archives (ue_shaders), not in the file — reading it whole finds nothing and fills the device's memory
+    if ue_modern_pack(path) and not (len(args) > 2 and args[2][0] in (UE_LEGACY, UE_IO)):   # planned UE5 jobs must reach the dedicated package readers below
         print(f'skipped {rel}: {os.path.getsize(path):,} bytes, an Unreal modern pak or an IoStore container (the shaders are in the shader code archives)', flush=True)
         return rel, {}, set(), {}
     found = []; trees = {}
