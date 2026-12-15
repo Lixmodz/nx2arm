@@ -3,6 +3,7 @@
 Run with: python -m unittest tests.test_uepak_ue51
 """
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
