@@ -1508,7 +1508,7 @@ def ue_legacy_jobs(files, parts=64, mains=()):
         try: inline, archives = ue51.pak_shader_sources(p, key(p))
         except (OSError, ValueError, struct.error): continue
         if inline: paks.append((p, r, archives))
-    print(f'UE inline discovery: {len(paks)} inline pak candidate(s); {len(key_of.found)} AES key(s) recovered from main', flush=True)
+    print(f'UE inline discovery: {len(paks)} inline pak candidate(s); {len(key_of.found)} AES key(s) recovered from main', file=sys.stderr, flush=True)
     # Sparking! ZERO can expose encrypted IoStore export bundles even when no
     # adjacent .pak passes pak_shader_sources(). Do not return early: discover
     # TOCs directly from the extracted game files and obtain their key from the
@@ -1534,7 +1534,7 @@ def ue_legacy_jobs(files, parts=64, mains=()):
         try: t = ue51.Toc(p)
         except (OSError, ValueError, struct.error) as e: print(f'[RED] /{r}: the container cannot be read ({e}); its shaders are left out', flush=True); continue
         bundles = t.export_bundles()
-        print(f'UE IoStore discovery: {os.path.basename(p)}; TOC v{t.version}; encrypted={bool(t.encrypted)}; chunks={len(t.ids)}; export bundles={len(bundles)}', flush=True)
+        print(f'UE IoStore discovery: {os.path.basename(p)}; TOC v{t.version}; encrypted={bool(t.encrypted)}; chunks={len(t.ids)}; export bundles={len(bundles)}', file=sys.stderr, flush=True)
         if not bundles: continue
         if t.encrypted:
             beside = p[:-len('.utoc')] + '.pak'
@@ -1556,7 +1556,7 @@ def ue_legacy_jobs(files, parts=64, mains=()):
             cur[(p, r)].append(name); size += raw
             if size >= step: jobs += [job(p_, r_, tag, ns) for (p_, r_), ns in cur.items()]; cur, size = collections.defaultdict(list), 0
         jobs += [job(p_, r_, tag, ns) for (p_, r_), ns in cur.items()]
-    print(f'UE inline jobs: {len(view)} pak file(s), {len(chunks)} IoStore export bundle(s), {len(jobs)} job(s), {len(key_of.found)} AES key(s)', flush=True)
+    print(f'UE inline jobs: {len(view)} pak file(s), {len(chunks)} IoStore export bundle(s), {len(jobs)} job(s), {len(key_of.found)} AES key(s)', file=sys.stderr, flush=True)
     return jobs, taken
 
 _PAKS = {}
@@ -1591,7 +1591,7 @@ def ue_io_shaders(path, rel, chunks, out, key=None):
     before = len(out)
     lost = ue_packages(((f'/{rel}#{names.get(i) or t.ids[i].hex()}', lambda i=i: t.read(i, decode=oodle)) for i in chunks), out)
     found = len(out) - before
-    print(f'UE IoStore shader scan: {os.path.basename(path)}; bundles={len(chunks)}; decoded shader records={found}' + (f'; unreadable={lost[2]} ({lost[1]})' if lost else ''), flush=True)
+    print(f'UE IoStore shader scan: {os.path.basename(path)}; bundles={len(chunks)}; decoded shader records={found}' + (f'; unreadable={lost[2]} ({lost[1]})' if lost else ''), file=sys.stderr, flush=True)
     return lost
 
 ZLIB_HEAD = re.compile(b'\x78[\x01\x5e\x9c\xda]')
@@ -1725,7 +1725,7 @@ def ue_inline_shaders(d, label, out):
         f'Oodle_tables_accepted={stats["oodle_tables_accepted"]}; '
         f'accepted_records={stats["accepted"]}; added={len(out)-before}; '
         f'first_reject={first_reject or "none"}',
-        flush=True
+        file=sys.stderr, flush=True
     )
 
 def ue_modern_pack(path):
