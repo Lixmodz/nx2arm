@@ -1509,7 +1509,10 @@ def ue_legacy_jobs(files, parts=64, mains=()):
         except (OSError, ValueError, struct.error): continue
         if inline: paks.append((p, r, archives))
     print(f'UE inline discovery: {len(paks)} inline pak candidate(s); {len(key_of.found)} AES key(s) recovered from main', flush=True)
-    if not paks: return [], set()
+    # Sparking! ZERO can expose encrypted IoStore export bundles even when no
+    # adjacent .pak passes pak_shader_sources(). Do not return early: discover
+    # TOCs directly from the extracted game files and obtain their key from the
+    # matching encrypted pak index when available.
     view, keys = {}, {}
     for p, r, archives in sorted(paks, key=lambda x: (x[1].endswith('_P.pak'), x[1])):   # patch paks last, so they replace; one view per pak folder (one per version given)
         try:   # all of a pak's names or none: a patch pak read halfway would still replace the base pak's files
@@ -1523,7 +1526,10 @@ def ue_legacy_jobs(files, parts=64, mains=()):
                 if entry.get('deleted'): view.pop(identity, None)
                 else: view[identity] = (p, r, name, entry['raw'])   # shared archives routed through ue51.job
         except (OSError, ValueError) as e: print(f'[RED] /{r}: the pak cannot be read ({e}); its shaders are left out', flush=True)
-    chunks, taken, folders = {}, {p for p, _, _ in paks}, {os.path.dirname(p) for p, _, _ in paks}
+    folders = {os.path.dirname(p) for p, _, _ in paks}
+    if not folders:
+        folders = {os.path.dirname(p) for p, r in files if p.endswith('.utoc')}
+    chunks, taken = {}, {p for p, _, _ in paks}
     for p, r in sorted(((p, r) for p, r in files if p.endswith('.utoc') and os.path.dirname(p) in folders), key=lambda x: ue51.mount_order(x[0])):
         try: t = ue51.Toc(p)
         except (OSError, ValueError, struct.error) as e: print(f'[RED] /{r}: the container cannot be read ({e}); its shaders are left out', flush=True); continue
@@ -1532,8 +1538,14 @@ def ue_legacy_jobs(files, parts=64, mains=()):
         if not bundles: continue
         if t.encrypted:
             beside = p[:-len('.utoc')] + '.pak'
-            keys[p] = (key(beside) if os.path.exists(beside) else None) or next(iter(key_of.found), None)
-            if not keys[p]: print(f'[RED] /{r}: the container is encrypted and no key of the game opens the pak beside it; its shaders are left out', flush=True); continue
+            try: beside_key = key(beside) if os.path.exists(beside) else None
+            except (OSError, ValueError, struct.error) as e:
+                beside_key = None
+                print(f'[RED] /{r}: could not recover the adjacent pak key ({e})', flush=True)
+            keys[p] = beside_key or next(iter(key_of.found), None)
+            if not keys[p]:
+                print(f'[RED] /{r}: the container is encrypted and no key was recovered from its adjacent pak or game main; its shaders are left out', flush=True)
+                continue
         taken.update([p, *t.ucas_paths()])
         chunks.update({(os.path.dirname(p), t.ids[i]): (p, r, i, t.ranges[i][1]) for i in bundles})
     jobs = []
