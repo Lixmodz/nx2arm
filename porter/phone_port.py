@@ -946,7 +946,16 @@ class PhonePort(pipeline.Port):
                 say(f'{v}: round {rnd + 1}: {got:,} of {len(want):,} Oodle streams decoded {self.oodle_where}')
                 if not got: raise BuildError(f"{v}: the game's Oodle decoder decoded none of {len(want):,} streams (see {self.logs / 'android_oodle_job.log'})")
             else: raise BuildError(f'{v}: the Unreal shader code archives still need Oodle streams after {self.UE_ROUNDS} rounds')
-            if not listing: raise BuildError(f'the RomFS has Unreal paks, but none under {d / "RomFS"} holds a shader code archive: where the shaders are has to be found first')
+            if not listing:
+                # Some UE5.1 Switch games (including Sparking! ZERO) keep material shaders
+                # inline in IoStore export bundles rather than standalone .ushaderbytecode
+                # archives. The inline path is scanned later by shader_split.py; an empty
+                # archive listing must not abort the port when that path was detected.
+                if getattr(self, 'ue_inline_why', ''):
+                    say(f'{v}: no standalone UE shader archive was found; continuing with detected inline sources ({self.ue_inline_why})')
+                    nsp.rmtree(jd)
+                    continue
+                raise BuildError(f'the RomFS has Unreal paks, but none under {d / "RomFS"} holds a shader code archive: where the shaders are has to be found first')
             if n:   # Oodle-compressed shaders in the paks' archives (Octopath Traveler 0): uepak.job's own job file
                 PROG.set(step=f"{v}: {n:,} shaders with the game's decoder {self.oodle_where}")
                 self.oodle_job(jd / 'oodle.job', jd / 'oodle.job.out')   # (finish reads job.json and the output only)
