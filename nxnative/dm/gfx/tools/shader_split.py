@@ -1615,66 +1615,118 @@ def _ue_lz4_starts(d, at):
         length += 255
 
 def ue_inline_shaders(d, label, out):
-    """Shaders kept inline in cooked Unreal packages (UE 4.18, DRAGON QUEST XI S: each material's shader map in its .uexp, 38 to 87 shaders in the ones looked at, and the engine's global shaders in
-    Engine/GlobalShaderCache-GLSL_SWITCH.bin, 945): each shader's code is a byte array (i32 length, then the bytes) holding one zlib stream, which inflates to an LSLG record as in the shader code
-    archives (uepak.lslg). Found by the zlib header and the length in front of it: a stream that inflates whole from exactly that many bytes and starts with LSLG (every such stream in the files
-    looked at). A record stored without compression (LSLG right after its length) is taken too. The engine combines vertex and pixel shaders per draw (separable_pairs)"""
+    """Read inline Unreal shader records; emit per-package diagnostics for UE 5.1."""
     import lz4.block
     import zlib
 
+    before = len(out)
+    stats = collections.Counter()
+    first_reject = ''
+
     def take(s, at, frequency=None):
+        nonlocal first_reject
+        stats['decoded_records'] += 1
         rec = uepak.lslg(s)
         if frequency is not None and (frequency not in uepak.FREQ or not rec or UE_TAG.get(rec[0]) != uepak.FREQ[frequency]):
+            stats['frequency_mismatch'] += 1
+            first_reject = first_reject or f'frequency mismatch at {at:#x}'
             return False
-        if not rec: red(f'{label}: the shader record at {at:#x} is not an LSLG record of the known layout')
+        if not rec:
+            stats['invalid_lslg'] += 1
+            first_reject = first_reject or f'invalid LSLG layout at {at:#x}'
+            red(f'{label}: the shader record at {at:#x} is not an LSLG record of the known layout')
         tag, ctl, code = rec; st = UE_TAG.get(tag)
-        if not st: red(f'{label}: the shader record at {at:#x} has stage tag {tag}')
+        if not st:
+            stats['unknown_stage'] += 1
+            first_reject = first_reject or f'unknown stage {tag} at {at:#x}'
+            red(f'{label}: the shader record at {at:#x} has stage tag {tag}')
         why = check(label, st, ctl, code)
-        if why: red(f'{label}: shader at {at:#x} ({st}): {why}')
+        if why:
+            stats['invalid_shader'] += 1
+            first_reject = first_reject or why
+            red(f'{label}: shader at {at:#x} ({st}): {why}')
         out.append((f'{label}#UE{at:x}', st, ctl, code))
+        stats['accepted'] += 1
         return True
+
     for m in ZLIB_HEAD.finditer(d):
+        stats['zlib_headers'] += 1
         i = m.start(); n = int.from_bytes(d[i - 4:i], 'little') if i >= 4 else 0
-        if not 2 <= n <= len(d) - i: continue
+        if not 2 <= n <= len(d) - i:
+            stats['zlib_bad_lengths'] += 1
+            continue
         z = zlib.decompressobj()
-        try: s = z.decompress(d[i:i + n])
-        except zlib.error: continue
-        if z.eof and not z.unused_data and s[:4] == b'LSLG': take(s, i)
-    import lz4.block   # (requirements.txt; imported here, not under the decode's except, so a missing module stops the split instead of skipping every LZ4 record)
+        try: decoded = z.decompress(d[i:i + n])
+        except zlib.error:
+            stats['zlib_decode_failures'] += 1
+            continue
+        if z.eof and not z.unused_data and decoded[:4] == b'LSLG':
+            take(decoded, i)
     for m in re.finditer(b'LSLG', d):
+        stats['lslg_markers'] += 1
         i = m.start(); n = int.from_bytes(d[i - 4:i], 'little') if i >= 4 else 0
         if 2 <= n <= len(d) - i and uepak.lslg(d[i:i + n]):
             take(d[i:i + n], i)
             continue
-        if i >= 5:   # the device decode's layout: [i32 compressed size][LZ4 block][i32 raw size][frequency byte], the token before the first literals
+        if i >= 5:
             for start, literals in _ue_lz4_starts(d, i):
+                stats['lz4_candidates'] += 1
                 size = struct.unpack_from('<I', d, start - 4)[0]
-                end = start + size
-                if end < i + literals or end + 5 > len(d):
+                finish = start + size
+                if finish < i + literals or finish + 5 > len(d):
+                    stats['lz4_bad_bounds'] += 1
                     continue
-                raw, frequency = struct.unpack_from('<IB', d, end)
+                raw, frequency = struct.unpack_from('<IB', d, finish)
                 if not size < raw <= min(MAX_UE_SHADER_SIZE, size * 255) or frequency not in uepak.FREQ:
+                    stats['lz4_bad_header'] += 1
                     continue
-                try:
-                    shader = lz4.block.decompress(d[start:end], uncompressed_size=raw)
+                try: shader = lz4.block.decompress(d[start:finish], uncompressed_size=raw)
                 except lz4.block.LZ4BlockError:
+                    stats['lz4_decode_failures'] += 1
                     continue
                 if len(shader) == raw and take(shader, start, frequency):
                     break
-    # UE 5.1 (Sparking! ZERO): FShaderMapResourceCode tables contain Oodle-compressed LSLG records inline.
-    # Prove a candidate table by decoding its first record before accepting its offsets.
+
+    # UE 5.1: FShaderMapResourceCode tables with Oodle-compressed LSLG records.
+    stats['oodle_markers'] = len(ue51.OODLE_BLOCK.findall(d))
+    proof = {'tested': 0, 'rejected': 0}
     def proved_shader(row):
         at, size, raw, frequency = row
-        try:
-            decoded = oodle(bytes(d[at:at + size]), raw)
+        proof['tested'] += 1
+        try: decoded = oodle(bytes(d[at:at + size]), raw)
         except Exception:
+            proof['rejected'] += 1
             return False
-        return len(decoded) == raw and decoded[:4] == b'LSLG'
-    for at, size, raw, frequency in ue51.shader_map_entries(d, proved_shader):
-        decoded = oodle(bytes(d[at:at + size]), raw)
+        if len(decoded) != raw or decoded[:4] != b'LSLG':
+            proof['rejected'] += 1
+            return False
+        return True
+
+    tables = ue51.shader_map_entries(d, proved_shader)
+    stats['oodle_tables_accepted'] = len(tables)
+    stats['oodle_proof_tested'] = proof['tested']
+    stats['oodle_proof_rejected'] = proof['rejected']
+    for at, size, raw, frequency in tables:
+        try: decoded = oodle(bytes(d[at:at + size]), raw)
+        except Exception as e:
+            stats['oodle_decode_failures'] += 1
+            red(f'{label}: Oodle shader at {at:#x} failed to decode ({e})')
         if len(decoded) != raw:
+            stats['oodle_size_mismatch'] += 1
             red(f'{label}: shader at {at:#x} decoded to {len(decoded)} bytes, expected {raw}')
         take(decoded, at, frequency)
+
+    print(
+        f'UE shader diagnostics: {label}; bytes={len(d):,}; '
+        f'zlib_headers={stats["zlib_headers"]}; zlib_decode_failures={stats["zlib_decode_failures"]}; '
+        f'LSLG_markers={stats["lslg_markers"]}; LZ4_candidates={stats["lz4_candidates"]}; '
+        f'LZ4_decode_failures={stats["lz4_decode_failures"]}; Oodle_markers={stats["oodle_markers"]}; '
+        f'Oodle_proof_tested={stats["oodle_proof_tested"]}; Oodle_proof_rejected={stats["oodle_proof_rejected"]}; '
+        f'Oodle_tables_accepted={stats["oodle_tables_accepted"]}; '
+        f'accepted_records={stats["accepted"]}; added={len(out)-before}; '
+        f'first_reject={first_reject or "none"}',
+        flush=True
+    )
 
 def ue_modern_pack(path):
     """Whether the file is an Unreal modern pak (version 11) or an IoStore container (.utoc / .ucas): the shaders of a modern Unreal game live in the shader code archives the decode stage
