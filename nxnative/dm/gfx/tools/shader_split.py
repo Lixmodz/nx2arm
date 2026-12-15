@@ -1605,7 +1605,7 @@ def ue_inline_shaders(d, label, out):
 
     def take(s, at, frequency=None):
         rec = uepak.lslg(s)
-        if frequency is not None and (not rec or UE_TAG.get(rec[0]) != uepak.FREQ[frequency]):
+        if frequency is not None and (frequency not in uepak.FREQ or not rec or UE_TAG.get(rec[0]) != uepak.FREQ[frequency]):
             return False
         if not rec: red(f'{label}: the shader record at {at:#x} is not an LSLG record of the known layout')
         tag, ctl, code = rec; st = UE_TAG.get(tag)
