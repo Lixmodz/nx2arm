@@ -752,16 +752,50 @@ class PhonePort(pipeline.Port):
         # Game Freak's GFPAKs and Trinity packs with Oodle entries: decoded by the game's own decoder on the Android device (device_oodle), or on this machine when the porter
         # runs on the phone app (local_oodle); PKZ packs still need the Mac host
         self.oodle_why = src['oodle_packs'][1] if src['oodle_packs'][0] and ('GFPAK' in src['oodle_packs'][1] or 'Trinity' in src['oodle_packs'][1]) else ''
-        # Unreal paks (version 11) and IoStore containers: their shader code archives are decoded with the game's own Oodle too (device_ue)
-        self.ue_why = src['ue_decode'][1] if src['ue_decode'][0] else ''
-        # Version-11 paks with the shaders inline in their cooked packages and Oodle-compressed entries (Shin Megami Tensei 5 Vengeance): ue_decode sees no shader code archives and
-        # oodle_packs no GFPAK / Trinity pack, but the split reads those paks itself (ue_legacy_jobs, ue_legacy_shaders) and its oodle() serve mode needs the game's own decoder. On
-        # the phone app the porter IS the device: ue_inline_oodle builds dmhost here and hands it to the split (DM_OODLE_HOST / DM_OODLE_MODULES) — no stop, the decoder runs here.
+        # Classify Unreal sources with the UE5.1-aware reader. Sparking! ZERO stores no
+        # .ushaderbytecode library: its material shaders are inline in encrypted IoStore
+        # export bundles, while the adjacent pak carries the global shader cache.
+        sys.path.insert(0, str(DM / 'gfx/tools'))
+        import uepak_ue51 as ue51
+        archive_paks, archive_tocs, inline_iostore = [], [], []
+        for v in self.versions:
+            rom = str(self.dirs[v] / 'RomFS')
+            main = str(self.dirs[v] / 'ExeFS/main')
+            key_of = ue51.Keys([main])
+            inline_paks = []
+            for pak in ue51.paks(rom):
+                try:
+                    key = key_of(pak)
+                except (OSError, ValueError, struct.error):
+                    key = None
+                try:
+                    inline_source, archive_source = ue51.pak_shader_sources(pak, key)
+                except (OSError, ValueError, struct.error):
+                    continue
+                if inline_source: inline_paks.append(pak)
+                if archive_source: archive_paks.append(pak)
+            archive_tocs.extend(ue51.io_shader_tocs(rom))
+            for pak in inline_paks:
+                for toc_path in sorted(Path(pak).parent.glob('*.utoc')):
+                    try:
+                        toc = ue51.Toc(str(toc_path))
+                        if toc.export_bundles(): inline_iostore.append(str(toc_path))
+                    except (OSError, ValueError, struct.error, IndexError):
+                        continue
+        self.ue_archive_needed = bool(archive_paks or archive_tocs)
+        self.ue_why = src['ue_decode'][1] if src['ue_decode'][0] and self.ue_archive_needed else ''
+        # Inline Oodle sources are decoded by the game's own host from the split. This
+        # includes UE5.1 IoStore export bundles, not just Oodle-compressed version-11 pak entries.
         inline = [p for v in self.versions for p in uepak.oodle_inline_paks(str(self.dirs[v] / 'RomFS'))]
+        names = list(dict.fromkeys(os.path.basename(str(p)) for p in inline))
+        inline_iostore = list(dict.fromkeys(inline_iostore))
         self.ue_inline_why = ''
-        if names := list(dict.fromkeys(os.path.basename(str(p)) for p in inline)):
-            self.ue_inline_why = f'{len(names)} version-11 Unreal pak(s) with the shaders inline in their cooked packages and Oodle-compressed ({", ".join(names)})'
-            say(f"{self.app_name}: {self.ue_inline_why}: the shader split decodes their entries with the game's own decoder built here (dmhost, DM_OODLE_HOST)")
+        if names or inline_iostore:
+            details = []
+            if names: details.append(f'{len(names)} inline Unreal pak(s): {", ".join(names)}')
+            if inline_iostore: details.append(f'{len(inline_iostore)} IoStore export container(s): {", ".join(Path(p).name for p in inline_iostore[:4])}')
+            self.ue_inline_why = '; '.join(details)
+            say(f"{self.app_name}: inline Unreal shaders detected ({self.ue_inline_why}); the shader split will use the game's own Oodle decoder (dmhost)")
         # Legacy Unreal paks with LZ5 blocks (DRAGON QUEST XI S): the files decoded by the game's own LZ5 on the device (device_ue_legacy), for a profile that opts in (ue_legacy_decode device)
         uld = self.g.get('ue_legacy_decode', '')
         if uld not in ('', 'device'): raise BuildError(f'{self.g.id}: ue_legacy_decode must be device or absent: {uld}')
@@ -809,7 +843,7 @@ class PhonePort(pipeline.Port):
                 try: Adb(self.tools['adb'], self.o.device or self.cfg.get('device'), log=say).pick()
                 except (AdbError, KeyError) as e: raise BuildError(f"{self.app_name} compiles some shaders at run time ({self.glslc_why}): the port boots the game on the Android device to "
                                                                    f'capture them, so connect it (adb) and port again ({e})') from e
-        for k in ('ue_legacy',) + (() if self.ue_why else ('ue_decode',)) + (() if self.oodle_why else ('oodle_packs',)):
+        for k in ('ue_legacy',) + (() if self.ue_why or not self.ue_archive_needed else ('ue_decode',)) + (() if self.oodle_why else ('oodle_packs',)):
             if src[k][0]: raise BuildError(f'{self.app_name} needs a step that boots the game in the Mac host ({src[k][1]}), which the Android port cannot run yet')
 
     def glslc_todo(self):
