@@ -46,7 +46,14 @@
 import json, os, posixpath, re, struct, sys
 from typing import cast
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
-from romfs import os, open
+# The Mac-side tool environment provides a romfs adapter for its virtual filesystem.
+# Android packages the extracted RomFS as ordinary files, so use Python's standard
+# filesystem APIs when that optional adapter is not installed.
+try:
+    from romfs import os, open
+except ImportError:
+    import os
+    from builtins import open
 from decomp import lz4_block, zstd_block, zstd_mod
 
 PAK_MAGIC, ARCHIVE_VERSION = 0x5A6F12E1, 2
